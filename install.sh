@@ -2,7 +2,7 @@
 # Installs the service and a TEST login only. Your real login is not changed.
 set -eu
 cd "$(dirname "$0")"
-apt-get install -y python3-cryptography python3-qrcode pamtester
+apt-get install -y python3-cryptography python3-qrcode pamtester adb
 install -d -m 755 /usr/local/lib/phoneunlock
 install -m 755 phoneunlock.py pam_check.py /usr/local/lib/phoneunlock/
 
@@ -25,7 +25,22 @@ auth    required   pam_deny.so
 account required   pam_permit.so
 PAM
 
+cat > /etc/systemd/system/phoneunlock-usb.service <<UNIT
+[Unit]
+Description=Phone unlock over USB
+
+[Service]
+Environment=HOME=/root
+ExecStart=/bin/sh -c 'while true; do adb wait-for-usb-device; adb -d reverse tcp:8765 tcp:8765; sleep 5; done'
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 systemctl daemon-reload
+systemctl enable phoneunlock-usb
+systemctl restart phoneunlock-usb
 systemctl enable phoneunlock
 systemctl restart phoneunlock
 echo "Installed."

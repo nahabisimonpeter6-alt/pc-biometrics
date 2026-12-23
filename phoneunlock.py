@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """phoneunlock: PC service. 'daemon' runs the service, 'pair' adds a phone."""
-import asyncio, base64, datetime, hashlib, json, os, secrets, socket, ssl, struct, sys, time
+import asyncio, base64, datetime, hashlib, json, os, secrets, socket, ssl, struct, subprocess, sys, time
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -77,11 +77,63 @@ async def send(writer, obj):
     await writer.drain()
 
 
-async def handle_phone(reader, writer):
-    device = None
+def output(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def addresses():
+    """Every way the phone can reach this PC: USB, Wi-Fi, Tailscale, Bluetooth."""
+    hosts = ["127.0.0.1", lan_ip()] + output("tailscale", "ip", "-4").split()
+    bt = output("bluetoothctl", "list").split()
+    return list(dict.fromkeys(hosts)), bt[1] if len(bt) > 1 else ""
+
+
+class Discovery(asyncio.DatagramProtocol):
+    """Lets a paired phone find the PC after its IP address changes."""
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        if data == b"phoneunlock?":
+            self.transport.sendto(b"phoneunlock!", addr)
+
+
+async def keepalive(writer):
+    try:
+        while True:
+            await asyncio.sleep(5)
+            await send(writer, {"type": "ping"})
+    except OSError:
+        writer.close()
+
+
+async def bluetooth(channel=22):
+    try:
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        s.setsockopt(274, 4, struct.pack("BB", 2, 0))  # require an encrypted, paired link
+        s.bind(("00:00:00:00:00:00", channel))
+        s.listen()
+        s.setblocking(False)
+    except (OSError, AttributeError) as e:
+        return print(f"bluetooth unavailable: {e}", flush=True)
+    loop = asyncio.get_running_loop()
+    while True:
+        conn, _ = await loop.sock_accept(s)
+        reader = asyncio.StreamReader()
+        transport, protocol = await loop.connect_accepted_socket(
+            lambda: asyncio.StreamReaderProtocol(reader), conn)
+        writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+        asyncio.create_task(handle_phone(reader, writer, pairing=False))
+
+
+async def handle_phone(reader, writer, pairing=True):
+    device = ping = None
     try:
         msg = json.loads(await asyncio.wait_for(reader.readline(), 10))
-        if msg["type"] == "pair":
+        if msg["type"] == "pair" and pairing:
             user, expiry = tokens.pop(msg["token"], (None, 0))
             if time.time() > expiry:
                 return await send(writer, {"type": "error", "error": "bad or expired token"})
@@ -98,6 +150,7 @@ async def handle_phone(reader, writer):
             return
         device = msg["device"]
         phones[device] = writer
+        ping = asyncio.create_task(keepalive(writer))
         while line := await reader.readline():
             reply = json.loads(line)
             entry = waiting.get(reply.get("nonce"))
@@ -106,6 +159,8 @@ async def handle_phone(reader, writer):
     except (ValueError, KeyError, TypeError, OSError, asyncio.TimeoutError):
         pass
     finally:
+        if ping:
+            ping.cancel()
         if device and phones.get(device) is writer:
             del phones[device]
         writer.close()
@@ -152,7 +207,7 @@ async def handle_local(reader, writer):
             tokens[token] = (msg["user"], time.time() + 300)
             crt, _ = make_cert()
             await send(writer, {"ok": True, "payload": {
-                "host": lan_ip(), "port": PORT, "cert": fingerprint(crt), "token": token}})
+                "hosts": addresses()[0], "bt": addresses()[1], "port": PORT, "cert": fingerprint(crt), "token": token}})
         else:
             await send(writer, {"ok": False})
     except (ValueError, KeyError, OSError):
@@ -168,6 +223,8 @@ async def daemon():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(*make_cert())
     await asyncio.start_server(handle_phone, "0.0.0.0", PORT, ssl=ctx)
+    await asyncio.get_running_loop().create_datagram_endpoint(Discovery, local_addr=("0.0.0.0", PORT))
+    bt_task = asyncio.create_task(bluetooth())
     if os.path.exists(SOCK):
         os.unlink(SOCK)
     local = await asyncio.start_unix_server(handle_local, SOCK)

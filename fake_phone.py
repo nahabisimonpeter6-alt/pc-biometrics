@@ -11,7 +11,7 @@ def connect(c):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE  # the certificate is pinned below instead
-    s = ctx.wrap_socket(socket.create_connection((c["host"], c["port"]), 10))
+    s = ctx.wrap_socket(socket.create_connection((c["hosts"][0], c["port"]), 10))
     if hashlib.sha256(s.getpeercert(binary_form=True)).hexdigest() != c["cert"]:
         sys.exit("certificate mismatch: this is not your PC")
     s.settimeout(None)
@@ -47,6 +47,8 @@ send(s, {"type": "hello", "device": c["device"]})
 print("waiting for unlock requests (Ctrl+C to stop)", flush=True)
 while line := f.readline():
     m = json.loads(line)
+    if m["type"] != "challenge":
+        continue
     print(m["message"])
     if input("Approve? [y/N] ").strip().lower() == "y":
         sig = key.sign(m["message"].encode(), ec.ECDSA(hashes.SHA256()))
