@@ -1,0 +1,8 @@
+fake_phone.json
+__pycache__/
+*.pem
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
